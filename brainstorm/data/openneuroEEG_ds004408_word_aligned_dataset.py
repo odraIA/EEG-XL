@@ -32,7 +32,16 @@ TASK_MODE = "listening"
 DEFAULT_TASKS: List[str] = ["listening"]
 DEFAULT_WORD_TIER_NAMES: Tuple[str, ...] = ("word", "words")
 DEFAULT_MONTAGE = "biosemi128"
-CACHE_VERSION = "ds004408_word_aligned_v2"
+CACHE_VERSION = "ds004408_word_aligned_v3"
+LEGACY_CACHE_VERSION = "ds004408_word_aligned_v2"
+# Forced-aligner non-speech labels found in the word tier ("sp" between words,
+# "sil" at the edges of each audio file). They are not words.
+DEFAULT_PAUSE_MARKERS: Tuple[str, ...] = ("sp", "sil", "spn")
+# The aligner transcript splits clitics into their own zero-gap interval
+# ("BOY" + "S", "DON" + "T", "I" + "LL"). Every occurrence of these tokens in
+# the 20 TextGrids is such a clitic.
+DEFAULT_CLITIC_TOKENS: Tuple[str, ...] = ("s", "t", "ll", "ve", "d", "re", "m")
+CLITIC_HANDLING_MODES: Tuple[str, ...] = ("merge", "drop", "keep")
 DEFAULT_VAL_SUBJECTS: List[str] = []
 DEFAULT_VAL_SESSIONS: List[str] = []
 
@@ -81,7 +90,7 @@ class OpenNeuroEEGDs004408WordAlignedDataset(OpenNeuroEEGWordAlignedDataset):
         subsegment_duration: float = 3.0,
         words_per_segment: int = 50,
         window_onset_offset: float = -0.5,
-        cache_dir: str = "./data/cache/ds004408_word_aligned_v2",
+        cache_dir: str = "./data/cache/ds004408_word_aligned_v3",
         subjects: Optional[Sequence[str]] = None,
         sessions: Optional[Sequence[str]] = None,
         tasks: Optional[Sequence[str]] = None,
@@ -101,8 +110,27 @@ class OpenNeuroEEGDs004408WordAlignedDataset(OpenNeuroEEGWordAlignedDataset):
         drop_bad_channels: bool = True,
         eeg_sensor_type: str = "grad",
         cache_version: str = CACHE_VERSION,
+        drop_pause_markers: bool = True,
+        pause_markers: Optional[Sequence[str]] = None,
+        clitic_handling: str = "merge",
+        clitic_tokens: Optional[Sequence[str]] = None,
         **kwargs: Any,
     ) -> None:
+        if clitic_handling not in CLITIC_HANDLING_MODES:
+            raise ValueError(
+                f"clitic_handling must be one of {CLITIC_HANDLING_MODES}; "
+                f"got {clitic_handling!r}"
+            )
+        self.drop_pause_markers = bool(drop_pause_markers)
+        self.pause_markers = frozenset(
+            str(marker).strip().lower()
+            for marker in (pause_markers or DEFAULT_PAUSE_MARKERS)
+        )
+        self.clitic_handling = str(clitic_handling)
+        self.clitic_tokens = frozenset(
+            str(token).strip().lower()
+            for token in (clitic_tokens or DEFAULT_CLITIC_TOKENS)
+        )
         self.word_tier_names = tuple(word_tier_names or DEFAULT_WORD_TIER_NAMES)
         self.montage_name = str(montage_name)
         self.drop_bad_channels = bool(drop_bad_channels)
@@ -216,7 +244,18 @@ class OpenNeuroEEGDs004408WordAlignedDataset(OpenNeuroEEGWordAlignedDataset):
             str(textgrid_path)
         ] = tier_name
 
-        events: List[Dict[str, Any]] = []
+        counts = self.alignment_report.setdefault(
+            "token_filter_counts",
+            {
+                "pause_markers_dropped": 0,
+                "clitics_merged": 0,
+                "clitics_dropped": 0,
+                "clitics_without_host": 0,
+            },
+        )
+        # (word, onset, duration) in tier order; windows are built afterwards
+        # so that a merged clitic keeps the onset of its host word.
+        tokens_in_order: List[List[Any]] = []
         for match in interval_matches:
             tokens = _tokenize_text(match.group("text"))
             if not tokens:
@@ -226,9 +265,28 @@ class OpenNeuroEEGDs004408WordAlignedDataset(OpenNeuroEEGWordAlignedDataset):
             duration = max(0.0, xmax - xmin)
             token_duration = duration / len(tokens) if duration > 0 else 0.0
             for token_idx, word in enumerate(tokens):
+                if self.drop_pause_markers and word in self.pause_markers:
+                    counts["pause_markers_dropped"] += 1
+                    continue
                 onset = audio_onset + xmin + token_idx * token_duration
-                events.append(self._word_event(word, onset, token_duration, rec))
+                if self.clitic_handling != "keep" and word in self.clitic_tokens:
+                    if self.clitic_handling == "drop":
+                        counts["clitics_dropped"] += 1
+                        continue
+                    if tokens_in_order:
+                        host = tokens_in_order[-1]
+                        host[0] = f"{host[0]}'{word}"
+                        host[2] = max(host[2], onset + token_duration - host[1])
+                        counts["clitics_merged"] += 1
+                    else:
+                        counts["clitics_without_host"] += 1
+                    continue
+                tokens_in_order.append([word, onset, token_duration])
 
+        events: List[Dict[str, Any]] = [
+            self._word_event(word, onset, duration, rec)
+            for word, onset, duration in tokens_in_order
+        ]
         events.sort(key=lambda item: item["window_start"])
         if not events:
             raise ValueError(
@@ -275,21 +333,26 @@ class OpenNeuroEEGDs004408WordAlignedDataset(OpenNeuroEEGWordAlignedDataset):
                 raw.drop_channels(bad_channels)
         return raw
 
+    def _stamp_cache_file(self, h5_file: h5py.File) -> None:
+        h5_file["sensor_types"][...] = self.eeg_sensor_type_id
+        h5_file.attrs["ds004408_cache_version"] = self.cache_version
+        h5_file.attrs["ds004408_word_tiers"] = json.dumps(self.word_tier_names)
+        h5_file.attrs["ds004408_montage"] = self.montage_name
+        h5_file.attrs["ds004408_drop_bad_channels"] = int(self.drop_bad_channels)
+        h5_file.attrs["ds004408_eeg_sensor_type"] = self.eeg_sensor_type
+
     def _ensure_cache(self, rec: Dict[str, Any]) -> Path:
         cache_path = super()._ensure_cache(rec)
         if cache_path in self._sensor_type_caches_ready:
             return cache_path
-        with h5py.File(cache_path, "r+") as h5_file:
-            sensor_types = h5_file["sensor_types"]
-            expected = np.full(sensor_types.shape, self.eeg_sensor_type_id, dtype=np.int64)
-            if not np.array_equal(np.asarray(sensor_types), expected):
-                sensor_types[...] = expected
-            h5_file.attrs["ds004408_cache_version"] = self.cache_version
-            h5_file.attrs["ds004408_word_tiers"] = json.dumps(self.word_tier_names)
-            h5_file.attrs["ds004408_montage"] = self.montage_name
-            h5_file.attrs["ds004408_drop_bad_channels"] = int(self.drop_bad_channels)
-            h5_file.attrs["ds004408_eeg_sensor_type"] = self.eeg_sensor_type
-            h5_file.flush()
+        # Read-only on purpose. This used to reopen the file for writing in
+        # every loader worker of every run, and files were left truncated.
+        with h5py.File(cache_path, "r") as h5_file:
+            sensor_types = np.asarray(h5_file["sensor_types"])
+        if not np.all(sensor_types == self.eeg_sensor_type_id):
+            # Built but never stamped by an interrupted run of the old code.
+            cache_path.unlink(missing_ok=True)
+            cache_path = super()._ensure_cache(rec)
         self._sensor_type_caches_ready.add(cache_path)
         return cache_path
 
@@ -305,6 +368,9 @@ __all__ = [
     "DEFAULT_WORD_TIER_NAMES",
     "DEFAULT_MONTAGE",
     "CACHE_VERSION",
+    "LEGACY_CACHE_VERSION",
+    "DEFAULT_PAUSE_MARKERS",
+    "DEFAULT_CLITIC_TOKENS",
     "DEFAULT_VAL_SUBJECTS",
     "DEFAULT_VAL_SESSIONS",
     "OpenNeuroEEGDs004408WordAlignedDataset",

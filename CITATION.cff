@@ -1,9 +1,27 @@
 cff-version: 1.2.0
-title: "EEG-XL: adaptación de modelos MEG de contexto largo a EEG"
+title: "EEG-XL: Transferring Long-Context MEG Pre-Training to EEG for Contextual Word Decoding"
 message: "If you use this software, please cite it as below."
 type: software
 authors:
-  - family-names: "Díaz"
+  - family-names: "Díaz-Peris"
     given-names: "Ricardo"
+    orcid: "https://orcid.org/0009-0009-8673-5633"
+  - family-names: "Botti"
+    given-names: "Vicent"
+    orcid: "https://orcid.org/0000-0002-6507-2756"
+  - family-names: "Juan"
+    given-names: "Alfons"
+    orcid: "https://orcid.org/0000-0002-9984-4072"
 year: 2026
 repository-code: "https://github.com/odraIA/EEG-XL"
+references:
+  - type: thesis
+    title: "Transferencia de modelos MEG de contexto largo a EEG para clasificación de palabras en escucha natural"
+    authors:
+      - family-names: "Díaz Peris"
+        given-names: "Ricardo"
+    year: 2026
+    institution:
+      name: "Universitat Politècnica de València"
+    thesis-type: "Master's thesis"
+    url: "https://riunet.upv.es/handle/10251/240421"

@@ -1,109 +1,84 @@
 # EEG-XL
 
-**Transferring long-context MEG models to EEG for word classification in natural reading and listening.**
+**Transferring Long-Context MEG Pre-Training to EEG for Contextual Word Decoding**
 
-Code for the Master's thesis *"Transferencia de modelos MEG de contexto largo a EEG para clasificación de palabras en lectura natural"* (Ricardo Díaz, Universitat Politècnica de València, 2026). Full text (in Spanish): [`memoria/tfm.pdf`](memoria/tfm.pdf).
+Code for the ESANN paper *"EEG-XL: Transferring Long-Context MEG Pre-Training to EEG for Contextual Word Decoding"* (Ricardo Díaz-Peris, Vicent Botti and Alfons Juan, VRAIN, Universitat Politècnica de València).
 
-EEG-XL adapts [MEG-XL](https://arxiv.org/abs/2602.02494), a self-supervised model that learns from 150-second windows of continuous MEG, to heterogeneous EEG recordings. The model is pretrained on continuous EEG (reading, then listening) and evaluated on contextual word retrieval on OpenNeuro ds004408.
+EEG-XL adapts [MEG-XL](https://arxiv.org/abs/2602.02494), a model pre-trained by masked token prediction on 150-second windows of MEG, to EEG montages of 32 to 128 electrodes. It is pre-trained on four public EEG corpora (about 380 hours, English, Dutch and Japanese), first on reading and then on listening data, and fine-tuned for contextual word decoding on the Broderick listening dataset (OpenNeuro ds004408), which is never seen in pre-training.
 
-**Main result:** 22.33 % balanced top-10 accuracy over the 250 most frequent words on the ds004408 test split (chance: 4 %).
+## Model
 
-## Architecture
+![EEG-XL: (a) the model and (b) the training](assets/readme/paper_architecture.png)
 
-![EEG-XL architecture](assets/readme/architecture.png)
+EEG-XL keeps the tokenizer, backbone and objective of MEG-XL and changes only what EEG requires:
 
-*Blue: kept from MEG-XL. Orange: changed for EEG. Green: self-supervised objective.*
+- **Input.** Recordings are filtered at 0.1–40 Hz and resampled to 50 Hz; each 3-second block is baseline-corrected, robustly scaled and clipped.
+- **Montages.** Each recording is represented by its channels, their 3-D positions and a binary channel mask. Padded channels are excluded from attention and from the loss, so no interpolation to a common montage is needed.
+- **Sensor embedding.** Electrode positions are normalised per recording and encoded with the MEG-XL Fourier features; the MEG orientation term is set to zero. An EEG row is added to the gradiometer and magnetometer rows of the sensor-type table, so the MEG-XL checkpoint loads unchanged; the EEG row starts as a copy of the magnetometer row.
+- **Pre-training curriculum.** Masked token prediction (frozen BioCodec tokenizer, criss-cross transformer), first on reading EEG (ZuCo 2.0, Nieuwland et al.), then on listening EEG (SparrKULee, JapanEEG listening tasks).
+- **Fine-tuning.** The 3-second windows (−0.5 to 2.5 s around onset) of 50 consecutive words form one 150-second input. Each window's output is pooled and mapped by an MLP to the T5-large embedding of the word with the D-SigLIP loss. A word is correct if it is among the 10 of the *M* most frequent words nearest to the prediction; we report balanced top-10 accuracy (chance 20% for *M* = 50, 4% for *M* = 250).
 
-The backbone, tokenizer and objective stay as close as possible to MEG-XL; the changes are concentrated in the EEG input.
+## Conditions
 
-- **Input.** 150 s windows, band-pass filtered at 0.1–40 Hz and resampled to 50 Hz (7500 samples per channel; effective band ≈ 0.1–25 Hz after resampling).
-- **Tokenizer.** A frozen [BioCodec](https://github.com/klean2050/BioCodec-release) encodes each channel independently with residual vector quantization: 6 quantizers, 256 codes each, temporal reduction factor 12 (7500 samples → 625 tokens).
-- **Input embedding.** Each token is the sum of the projected RVQ codes, a Gaussian Fourier embedding of the electrode's 3D position, and a learned sensor-type embedding (gradiometer / magnetometer / EEG). The MEG coil-orientation term is zeroed for EEG.
-- **Heterogeneous montages.** Datasets with 64, 105, 128 or variable channel counts share one channel dimension; absent channels are masked in both attention and loss, with no spatial interpolation.
-- **Encoder.** 8 criss-cross Transformer layers (8 heads, latent size 512). Half of the latent dimension attends across sensors at the same time step, the other half across time within a sensor.
-- **Objective.** Masked token prediction: 20 of the 50 three-second blocks are masked across all real channels, and the model predicts the BioCodec codes with cross-entropy averaged over the 6 quantizers.
+| Paper | Code label | Description |
+|---|---|---|
+| None | `random_init` | Randomly initialised model, fine-tuned directly |
+| EEG | `eeg_from_scratch` | EEG curriculum from random weights |
+| MEG-XL / EEG-emb | `megxl_eeg2` | EEG curriculum from the MEG-XL checkpoint, dedicated EEG row |
+| MEG-XL direct | `megxl_direct` | MEG-XL checkpoint fine-tuned without EEG pre-training |
+| Supervised baseline | `dascoli_supervised` | Re-implementation of d'Ascoli et al. (218.6 M parameters), same data, split, targets and loss |
 
-| Component | Type | Parameters |
-|---|---|---:|
-| `tokenizer` | `BioCodecTokenizerAdapter` (frozen) | 3.2 M |
-| `rvq_projector` | `Linear` | 49.7 K |
-| `position_fourier_emb` | `GaussianFourierEmb3D` | 375 |
-| `position_projector` | `Linear` | 128 K |
-| `orientation_fourier_emb` | `GaussianFourierEmb3D` | 375 |
-| `orientation_projector` | `Linear` | 128 K |
-| `sensor_type_layer` | `Embedding` | 1.5 K |
-| `criss_cross_transformer` | `SpatialTemporalEncoder` | 21.0 M |
-| `output_head` | `Linear` | 787 K |
-| **Trainable** | | **22.1 M** |
-| **Total** | | **25.3 M** |
-
-### Word-level fine-tuning
-
-![Word fine-tuning and evaluation](assets/readme/finetuning.png)
-
-For each word in ds004408, a 3 s EEG window is taken from 0.5 s before to 2.5 s after word onset; 50 consecutive words form one 150 s input. The encoder output for each word is averaged over time, flattened and projected by a two-layer MLP (2048 hidden units) to a 1024-dimensional vector. Targets are layer-12 embeddings from T5-large, trained with a SigLIP-style contrastive loss. At evaluation, predictions are ranked by cosine similarity against the embeddings of the 50 or 250 most frequent words.
-
-### Experimental design
-
-![Experimental design](assets/readme/design.png)
-
-Three pretrained variants follow the same two-stage schedule, reading (Nieuwland et al., ZuCo 2.0) then listening (SparrKULee, OpenNeuro ds007808), and differ only in initialisation and in the sensor-type embedding used for EEG channels. A fourth condition is fine-tuned directly from random initialisation. ds004408 is never seen during pretraining.
+`megxl_eeg1` reuses the magnetometer row instead of a dedicated EEG row (the ablation reported in the Results).
 
 ## Results
 
-### Word retrieval on OpenNeuro ds004408 (test split)
+Broderick dataset: 19 participants, 128 electrodes, 1,605 word types. The 217 distinct 50-word sequences are hashed by their text into training, validation and test (173/22/22). Balanced top-10 accuracy (%), mean ± s.e.m. over seeds (five seeds at 100%, three at 13%). "Full": all 1,605 word types. Chance: 20, 4 and 0.6%.
 
-Top-10 accuracy. "Balanced" is the macro-average over words and is the primary metric. Each row uses the checkpoint with the best balanced top-10 (250 words) on validation.
+| Model | 50 words, 13% | 250 words, 13% | 50 words, 100% | 250 words, 100% | Full, 100% |
+|---|---:|---:|---:|---:|---:|
+| None | 20.0 ± 0.0 | 3.7 ± 0.4 | 19.9 ± 0.1 | 3.5 ± 0.3 | 0.4 ± 0.1 |
+| EEG | 52.7 ± 1.9 | 15.7 ± 0.6 | 62.5 ± 0.3 | 23.0 ± 0.2 | 7.9 ± 0.1 |
+| MEG-XL direct | 57.3 ± 0.8 | 17.1 ± 0.3 | 62.6 ± 0.4 | 22.8 ± 0.5 | 8.2 ± 0.2 |
+| MEG-XL / EEG-emb | 56.3 ± 0.8 | 16.5 ± 0.8 | 64.6 ± 0.5 | 22.7 ± 0.4 | 8.5 ± 0.2 |
+| *MEG-XL on MEG, MEG-MASC* | 47.0 ± 0.9 | 16.8 ± 0.4 | 46.4 ± 1.3 | 16.8 ± 1.7 | – |
+| *MEG-XL on MEG, Armeni* | 54.9 ± 0.5 | 19.7 ± 0.3 | 61.2 ± 0.4 | 25.4 ± 0.1 | – |
 
-| Condition | Selected epoch | Top-10, 50 words | Balanced, 50 | Top-10, 250 words | Balanced, 250 | × chance |
-|---|:---:|---:|---:|---:|---:|---:|
-| No pretraining | 3 | 27.77 % | 20.00 % | 14.66 % | 4.05 % | 1.01 |
-| EEG pretraining from scratch | 5 | 64.62 % | 61.63 % | 39.89 % | 19.95 % | 4.99 |
-| MEG-XL transfer, EEG embedding | 4 | 63.62 % | 62.50 % | 40.98 % | 20.56 % | 5.14 |
-| **MEG-XL transfer, MEG embedding** | 3 | **64.92 %** | **64.19 %** | **42.89 %** | **22.32 %** | **5.58** |
-| Uniform chance | – | 20.00 % | 20.00 % | 4.00 % | 4.00 % | – |
+The last two rows are published MEG-XL results on MEG (Jayalath et al., 2026).
 
-Differences between conditions, in percentage points of balanced top-10:
+- Pre-training makes the task learnable: from random weights the same architecture stays at chance in all 26 runs, at any data size. EEG pre-training adds 42.6 and 19.5 percentage points (pp) over 50 and 250 words.
+- The supervised baseline is outperformed by the EEG model by +24.9 pp (50 words) and +13.0 pp (250 words), with fewer parameters (158 M vs. 218.6 M).
+- With all labels, MEG-XL fine-tuned directly matches the model pre-trained on 380 hours of EEG. Starting the curriculum from MEG-XL adds +2.1 pp over 50 words (p = 0.029), a gain that holds across splits but not over 250 words.
+- Holding out whole recording runs yields similar accuracies (59.4–59.8% and 19.4–21.1%).
 
-| Comparison | Δ 50 words | Δ 250 words |
-|---|---:|---:|
-| EEG pretraining: from scratch − no pretraining | +41.63 | +15.90 |
-| MEG-XL transfer: EEG embedding − from scratch | +0.87 | +0.61 |
-| Sensor embedding: MEG embedding − EEG embedding | +1.69 | +1.76 |
+![Data efficiency](assets/readme/paper_data_efficiency.png)
 
-- Fine-tuning from random initialisation stays at chance on the balanced metric.
-- Self-supervised EEG pretraining accounts for most of the gain (4.05 % → 19.95 %).
-- Initialising from MEG-XL adds a smaller improvement, and reusing the magnetometer embedding gives the best result in this run.
-- The best checkpoints appear early (epochs 3–5); further fine-tuning lowers validation accuracy.
+*Balanced top-10 accuracy against the fraction of training sequences, over (a) 50 and (b) 250 words (mean, s.e.m. and single seeds).*
 
-![Validation balanced top-10 accuracy, 250 words](assets/readme/ds004408_val_balanced_top10_250.png)
+With little labelled data the ranking reverses: at 1% of the sequences (about ten minutes of EEG) the EEG model still reaches 29.6% and 7.0%, whereas MEG-XL / EEG-emb stays at chance up to 2% and reaches only 23.0% at 4%.
 
-*Validation balanced top-10 accuracy (250 words) during fine-tuning. `random_init`: no pretraining; `eeg_from_scratch`: EEG pretraining from scratch; `megxl_eeg1` / `megxl_eeg2`: the two MEG-XL transfer variants.*
+## Reproducing the experiments
 
-Test-set coverage: the 50-word vocabulary covers 20 045 of 35 150 examples (57.03 %) and the 250-word vocabulary 28 120 (80.00 %).
+All jobs run in Docker (see [`docs/SETUP.md`](docs/SETUP.md) for setup, data and checkpoint locations).
 
-### Self-supervised pretraining (validation)
+1. **Pre-training curriculum** (reading, then listening; one run per condition): `scripts/preprocess_eeg_language_curriculum.py` builds the caches and `scripts/run_eeg_language_curriculum_three_models_worker.py` trains the curricula.
+2. **Fine-tuning on ds004408**: `scripts/run_ds004408_protocol_blocks.py` queues every fine-tuning of the paper, one container per job:
+   - `A`: 100% of the training data, seeds 42–46;
+   - `B`: 13% of the training data, 3 seeds;
+   - `C`: data-efficiency curve (1, 2, 4, 7, 25, 50%), 3 seeds;
+   - `D`: two more hashed splits and the held-out recording-run split, 3 seeds.
 
-Best checkpoint per stage by validation loss; accuracy is the mean masked-token accuracy over the 6 quantizers.
+   ```bash
+   python scripts/run_ds004408_protocol_blocks.py --run-id <RUN_ID> --blocks A,B,C,D --dry-run
+   python scripts/run_ds004408_protocol_blocks.py --run-id <RUN_ID> --blocks A,B,C,D --gpus 0,1
+   ```
+3. **Supervised baseline**: `RUN_ID=<RUN_ID> GPU=0 bash scripts/run_ds004408_dascoli_baseline.sh` (config `configs/ds004408_dascoli_baseline.yaml`).
+   Progress can be followed in a read-only web monitor: `docker compose -f docker-compose.ds004408-monitor.yml up -d` (port 8093).
+4. **Tables, paired tests and figures**: `python scripts/aggregate_ds004408_protocol.py --root results/ds004408_protocol_matched/<RUN_ID>`.
 
-| Condition | Reading epoch | Reading loss | Reading acc. | Listening epoch | Listening loss | Listening acc. |
-|---|:---:|---:|---:|:---:|---:|---:|
-| EEG pretraining from scratch | 48 | 4.6988 | 4.96 % | 30 | 4.5489 | 5.74 % |
-| MEG-XL transfer, EEG embedding | 47 | 4.6688 | 5.22 % | 25 | 4.5340 | 5.74 % |
-| MEG-XL transfer, MEG embedding | 47 | 4.6688 | 5.22 % | 25 | 4.5337 | 5.74 % |
-
-| Reading stage | Listening stage |
-|:---:|:---:|
-| ![Reading-stage validation accuracy](assets/readme/pretraining_reading_val_accuracy.png) | ![Listening-stage validation accuracy](assets/readme/pretraining_listening_val_accuracy.png) |
-
-*Validation token accuracy per epoch. "Desde cero": from scratch; "MEG-XL #1" / "#2": the two MEG-XL transfer variants (nearly overlapping). Error bars: one standard deviation across the 6 quantizers.*
-
-### Comparison with prior work
-
-Under the same metric (balanced top-10 over the 250 most frequent words), d'Ascoli et al. (2025) report approximately 20 % on ds004408; the best EEG-XL model reaches 22.32 %. Splits and preprocessing are not identical across works and each condition here was run with a single seed (42), so the difference is descriptive rather than a claim of superiority.
+Protocol decisions (pause markers, clitics, split, vocabulary) and the checks that were run are in [`docs/ds004408_protocol_decisions.md`](docs/ds004408_protocol_decisions.md).
 
 ## More
 
-- Setup and running the experiments: [`docs/SETUP.md`](docs/SETUP.md) and [`README_REPRODUCIBILIDAD.md`](README_REPRODUCIBILIDAD.md) (Spanish).
+- This work grew out of the Master's thesis: Díaz Peris, R. (2026). *Transferencia de modelos MEG de contexto largo a EEG para clasificación de palabras en escucha natural*. Universitat Politècnica de València. [riunet.upv.es/handle/10251/240421](https://riunet.upv.es/handle/10251/240421)
 - Citation: [`CITATION.cff`](CITATION.cff).
 - License: [`LICENSE`](LICENSE); code derived from MEG-XL is covered by [`LICENSE_MEGXL`](LICENSE_MEGXL).

@@ -1,0 +1,56 @@
+# Supervised baseline of d'Ascoli et al. on OpenNeuro ds004408.
+#
+# Data, split, vocabulary, targets, loss, metrics and early stopping are
+# inherited unchanged from ds004408_word_finetuning. Only the model and its
+# optimisation recipe follow sentence_decoding/grids/defaults.py of the
+# released code.
+
+defaults:
+  - ds004408_word_finetuning
+  - _self_
+
+model:
+  # The evaluator still builds the CrissCross model; the baseline ignores it.
+  train_from_scratch: true
+
+training:
+  # Sequences of 50 words per batch. Their batches hold 128 words; 3 x 50 is
+  # the closest whole number of sequences.
+  batch_size: 3
+
+baseline:
+  # Early stopping is switched off (patience = num_epochs); the test is still
+  # run on the checkpoint with the best validation accuracy. This model first
+  # falls onto the constant solution of the loss (every window gets the same
+  # vector, train loss ~5.99 = ln(150) + 1, validation at chance) and needs
+  # several epochs to leave it. With the protocol's patience of 10 the runs of
+  # 2026-10-13 were stopped on that plateau, or shortly after leaving it.
+  patience: 50
+  lr: 1.0e-4
+  weight_decay: 0.0
+  gradient_clip_val: 0.0
+  model:
+    hidden: 160
+    depth: 5
+    kernel_size: 3
+    dilation_growth: 2
+    dilation_period: 5
+    skip: true
+    batch_norm: true
+    dropout_input: 0.1
+    glu: 2
+    glu_context: 1
+    initial_linear: 512
+    merger_channels: 270
+    merger_pos_dim: 2048
+    merger_dropout: 0.2
+    attention_hidden: 256
+    use_transformer: true
+    transformer_depth: 16
+    transformer_heads: 16
+    transformer_attn_dropout: 0.1
+
+logging:
+  experiment_name: "dascoli-supervised-word-classification-ds004408-eeg-50Hz"
+  save_dir: "./logs/word_classification_ds004408_dascoli"
+  checkpoint_dir: "./checkpoints/word_classification_ds004408_dascoli"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import warnings
 from dataclasses import dataclass
@@ -17,10 +18,12 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from .preprocessing import _process_single_chunk, is_hdf5_cache_readable
+from .preprocessing import _cache_write_lock, _process_single_chunk, is_hdf5_cache_readable
 
 
 EEG_SENSOR_TYPE_ID = 2
+# A build takes a few minutes; a lock older than this was left by a killed process.
+CACHE_LOCK_STALE_SECONDS = 30 * 60
 _TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*")
 _BIDS_ENTITY_RE = re.compile(r"(?P<key>[a-zA-Z0-9]+)-(?P<value>[^_]+)")
 _TEXTGRID_INTERVAL_RE = re.compile(
@@ -798,41 +801,52 @@ class BIDSEEGWordAlignedDataset(Dataset):
             rows.append(np.concatenate([pos, direction]))
         return np.asarray(rows, dtype=np.float32)
 
+    def _stamp_cache_file(self, h5_file: h5py.File) -> None:
+        """Hook for subclasses to adjust a new cache file before it is published."""
+
     def _ensure_cache(self, rec: Dict[str, Any]) -> Path:
         cache_path = Path(rec["cache_path"])
         if is_hdf5_cache_readable(cache_path):
             return cache_path
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp")
-        raw = self._read_raw(rec["raw_path"])
-        data = raw.get_data().astype(np.float32, copy=False)
-        sensor_xyzdir = self._sensor_xyzdir_from_raw(raw)
-        sensor_types = np.full(len(raw.ch_names), EEG_SENSOR_TYPE_ID, dtype=np.int64)
-        chunks = (data.shape[0], max(1, int(round(raw.info["sfreq"]))))
+        # The loader workers of every concurrent run share these files, so only
+        # one process builds a missing file and the others wait for it.
+        lock_path = cache_path.with_name(f"{cache_path.name}.lock")
+        with _cache_write_lock(lock_path, stale_seconds=CACHE_LOCK_STALE_SECONDS):
+            if is_hdf5_cache_readable(cache_path):
+                return cache_path
 
-        try:
-            with h5py.File(tmp_path, "w") as f:
-                f.create_dataset("data", data=data, chunks=chunks, compression=None)
-                f.create_dataset("sensor_xyzdir", data=sensor_xyzdir, compression=None)
-                f.create_dataset("sensor_types", data=sensor_types, compression=None)
-                f.create_dataset("channel_names", data=[name.encode("utf-8") for name in raw.ch_names], compression=None)
-                f.attrs["sample_freq"] = float(raw.info["sfreq"])
-                f.attrs["n_channels"] = int(data.shape[0])
-                f.attrs["n_samples"] = int(data.shape[1])
-                f.attrs["dataset_name"] = self.dataset_name
-                f.attrs["task_mode"] = self.task_mode
-                f.attrs["tokenizer_name"] = self.tokenizer_name
-                f.attrs["preproc_l_freq"] = _safe_attr(self.l_freq)
-                f.attrs["preproc_h_freq"] = _safe_attr(self.h_freq)
-                f.attrs["preproc_target_sfreq"] = float(self.target_sfreq)
-                for key in ("subject", "session", "task", "run"):
-                    f.attrs[key] = _safe_attr(rec.get(key))
-                f.flush()
-            tmp_path.replace(cache_path)
-        finally:
-            if tmp_path.exists():
-                tmp_path.unlink()
+            tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+            raw = self._read_raw(rec["raw_path"])
+            data = raw.get_data().astype(np.float32, copy=False)
+            sensor_xyzdir = self._sensor_xyzdir_from_raw(raw)
+            sensor_types = np.full(len(raw.ch_names), EEG_SENSOR_TYPE_ID, dtype=np.int64)
+            chunks = (data.shape[0], max(1, int(round(raw.info["sfreq"]))))
+
+            try:
+                with h5py.File(tmp_path, "w") as f:
+                    f.create_dataset("data", data=data, chunks=chunks, compression=None)
+                    f.create_dataset("sensor_xyzdir", data=sensor_xyzdir, compression=None)
+                    f.create_dataset("sensor_types", data=sensor_types, compression=None)
+                    f.create_dataset("channel_names", data=[name.encode("utf-8") for name in raw.ch_names], compression=None)
+                    f.attrs["sample_freq"] = float(raw.info["sfreq"])
+                    f.attrs["n_channels"] = int(data.shape[0])
+                    f.attrs["n_samples"] = int(data.shape[1])
+                    f.attrs["dataset_name"] = self.dataset_name
+                    f.attrs["task_mode"] = self.task_mode
+                    f.attrs["tokenizer_name"] = self.tokenizer_name
+                    f.attrs["preproc_l_freq"] = _safe_attr(self.l_freq)
+                    f.attrs["preproc_h_freq"] = _safe_attr(self.h_freq)
+                    f.attrs["preproc_target_sfreq"] = float(self.target_sfreq)
+                    for key in ("subject", "session", "task", "run"):
+                        f.attrs[key] = _safe_attr(rec.get(key))
+                    self._stamp_cache_file(f)
+                    f.flush()
+                tmp_path.replace(cache_path)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
 
         return cache_path
 

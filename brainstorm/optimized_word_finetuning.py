@@ -32,6 +32,7 @@ from brainstorm import evaluate_criss_cross_word_classification as base
 from brainstorm.eval_metrics_history import append_epoch_metrics_history, resolve_checkpoint_dir
 from brainstorm.losses.contrastive import SigLipLoss
 from brainstorm.models.criss_cross_transformer import CrissCrossTransformerModule
+from brainstorm.window_predictions import PREDICTIONS_FILENAME, save_window_predictions
 
 
 logger = logging.getLogger(__name__)
@@ -208,6 +209,8 @@ def _evaluate_epoch(
     amp_dtype: str,
     features_only_forward: bool,
     description: str,
+    predictions_dir: Optional[Path] = None,
+    save_scores: bool = False,
 ) -> Dict[str, float]:
     criss_cross_model.eval()
     word_mlp.eval()
@@ -216,6 +219,7 @@ def _evaluate_epoch(
     predictions: List[torch.Tensor] = []
     targets: List[torch.Tensor] = []
     labels: List[torch.Tensor] = []
+    window_meta: List[Dict[str, Any]] = []
 
     with torch.inference_mode():
         for batch in tqdm(dataloader, desc=description):
@@ -237,6 +241,7 @@ def _evaluate_epoch(
             predictions.append(pred_embs.cpu())
             targets.append(target_embs.cpu())
             labels.append(batch["word_labels"].cpu())
+            window_meta.extend(batch.get("window_meta", []))
 
     if not losses:
         return _empty_eval_metrics(retrieval_set_sizes, k)
@@ -267,6 +272,27 @@ def _evaluate_epoch(
         )
 
     metrics.update(base.compute_embedding_metrics(all_predictions, all_targets))
+
+    if predictions_dir is not None and len(window_meta) == int(all_labels.shape[0]):
+        summary = save_window_predictions(
+            predictions_dir,
+            window_meta,
+            all_predictions,
+            all_labels,
+            vocab_embeddings_cpu,
+            retrieval_set_sizes,
+            k=k,
+            save_scores=save_scores,
+        )
+        logger.info(
+            f"Per-window test predictions: {Path(predictions_dir) / PREDICTIONS_FILENAME}"
+        )
+        for label, values in summary["retrieval_sets"].items():
+            logger.info(
+                f"  [Retrieval {label}] balanced top-{k}: "
+                f"{values['balanced_topk_accuracy']:.4f}, distinct top-{k} sets: "
+                f"{values['n_distinct_topk_sets']}, constant: {values['constant_topk']}"
+            )
     return metrics
 
 
@@ -649,6 +675,12 @@ def optimized_train_and_evaluate(
         settings["amp_dtype"],
         settings["features_only_forward"],
         "Final test",
+        predictions_dir=(
+            Path(cfg.logging.save_dir)
+            if bool(cfg.evaluation.get("save_test_predictions", True))
+            else None
+        ),
+        save_scores=bool(cfg.evaluation.get("save_test_scores", False)),
     )
 
     logger.info("\n=== Final Test Results ===")

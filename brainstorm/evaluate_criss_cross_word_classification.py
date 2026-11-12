@@ -27,6 +27,7 @@ Usage:
 """
 
 import logging
+import csv
 import hashlib
 import json
 import os
@@ -519,7 +520,101 @@ def hash_key_to_split(key: str, split_ratios: List[float], seed: int = 42) -> st
     return "test"
 
 
+def resolve_split_seed(cfg: DictConfig) -> int:
+    """Seed of the data partition.
+
+    ``data.split_seed`` fixes the train/val/test partition independently of
+    ``seed``, which then only controls initialisation, data order and the
+    training-subset sampling. When it is unset the partition follows ``seed``
+    (the historical behaviour).
+    """
+    split_seed = cfg.data.get("split_seed", None)
+    return int(cfg.seed if split_seed is None else split_seed)
+
+
+def rank_keys_to_splits(
+    keys: List[str],
+    split_ratios: List[float],
+    seed: int = 42,
+) -> Dict[str, str]:
+    """Assign group keys to splits by the rank of their salted hash.
+
+    Thresholding the hash gives partition sizes that fluctuate with the seed
+    when there are only a few hundred groups. Ranking the hashes and cutting
+    at fixed positions gives the requested proportions exactly (up to
+    rounding), while the assignment stays deterministic for a given seed.
+    """
+    unique_keys = sorted(set(keys))
+    ordered = sorted(
+        unique_keys,
+        key=lambda key: (
+            hashlib.sha256(f"{seed}:{key}".encode("utf-8")).hexdigest(),
+            key,
+        ),
+    )
+    n_total = len(ordered)
+    n_val = int(round(float(split_ratios[1]) * n_total))
+    n_test = int(round(float(split_ratios[2]) * n_total))
+    n_train = n_total - n_val - n_test
+    assignment: Dict[str, str] = {}
+    for position, key in enumerate(ordered):
+        if position < n_train:
+            assignment[key] = "train"
+        elif position < n_train + n_val:
+            assignment[key] = "val"
+        else:
+            assignment[key] = "test"
+    return assignment
+
+
+def _normalise_run_id(value: Any) -> str:
+    text = str(value).strip().lower().removeprefix("run-")
+    return str(int(text)) if text.isdigit() else text
+
+
+def get_dataset_segment_metadata(dataset: Any, idx: int) -> Dict[str, Any]:
+    if hasattr(dataset, "get_segment_metadata"):
+        return dict(dataset.get_segment_metadata(idx))
+    if isinstance(dataset, torch.utils.data.Subset):
+        return get_dataset_segment_metadata(dataset.dataset, dataset.indices[idx])
+    return {}
+
+
+def assign_held_out_run_splits(
+    dataset: Any, cfg: DictConfig
+) -> Tuple[List[int], List[int], List[int], Dict[int, str]]:
+    """Hold out whole recording runs for validation and test."""
+    val_runs = {_normalise_run_id(run) for run in (cfg.data.get("val_runs", None) or [])}
+    test_runs = {_normalise_run_id(run) for run in (cfg.data.get("test_runs", None) or [])}
+    if not val_runs or not test_runs:
+        raise ValueError("data.split_method=runs requires data.val_runs and data.test_runs")
+    if val_runs & test_runs:
+        raise ValueError(f"Runs in both val and test: {sorted(val_runs & test_runs)}")
+
+    split_indices: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+    idx_to_key: Dict[int, str] = {}
+    for idx in range(len(dataset)):
+        run = _normalise_run_id(get_dataset_segment_metadata(dataset, idx).get("run", ""))
+        split = "test" if run in test_runs else "val" if run in val_runs else "train"
+        split_indices[split].append(idx)
+        idx_to_key[idx] = f"run-{run}"
+    logger.info(
+        f"Using held-out-run split: val runs {sorted(val_runs)}, test runs {sorted(test_runs)}"
+    )
+    return split_indices["train"], split_indices["val"], split_indices["test"], idx_to_key
+
+
 def assign_no_leak_splits(dataset: Any, cfg: DictConfig) -> Tuple[List[int], List[int], List[int], Dict[int, str]]:
+    split_method = str(cfg.data.get("split_method", "hash_threshold"))
+    if split_method == "runs":
+        return assign_held_out_run_splits(dataset, cfg)
+    if split_method not in ("hash_threshold", "hash_rank"):
+        raise ValueError(
+            f"Unknown data.split_method={split_method!r}; "
+            "expected hash_threshold, hash_rank or runs"
+        )
+    split_seed = resolve_split_seed(cfg)
+
     preference = cfg.data.get("split_group", "sentence")
     candidates = ["sentence"] if preference == "sentence" else [preference]
     if preference == "auto":
@@ -534,10 +629,19 @@ def assign_no_leak_splits(dataset: Any, cfg: DictConfig) -> Tuple[List[int], Lis
             groups.setdefault(key, []).append(idx)
             idx_to_key[idx] = key
 
+        if split_method == "hash_rank":
+            key_to_split = rank_keys_to_splits(
+                list(groups), cfg.data.split_ratios, split_seed
+            )
+        else:
+            key_to_split = {
+                key: hash_key_to_split(key, cfg.data.split_ratios, split_seed)
+                for key in groups
+            }
+
         split_indices = {"train": [], "val": [], "test": []}
         for key, indices in groups.items():
-            split = hash_key_to_split(key, cfg.data.split_ratios, cfg.seed)
-            split_indices[split].extend(indices)
+            split_indices[key_to_split[key]].extend(indices)
 
         result = (
             split_indices["train"],
@@ -552,8 +656,73 @@ def assign_no_leak_splits(dataset: Any, cfg: DictConfig) -> Tuple[List[int], Lis
 
     assert best_result is not None
     train_indices, val_indices, test_indices, idx_to_key, group_kind = best_result
-    logger.info(f"Using no-leak split group: {group_kind}")
+    logger.info(
+        f"Using no-leak split group: {group_kind} "
+        f"(method={split_method}, split_seed={split_seed})"
+    )
     return train_indices, val_indices, test_indices, idx_to_key
+
+
+def write_split_assignment(
+    save_dir: Path,
+    dataset: Any,
+    cfg: DictConfig,
+    split_indices: Dict[str, List[int]],
+    idx_to_group: Dict[int, str],
+) -> Dict[str, Any]:
+    """Record which segment went to which partition and a stable split id.
+
+    The id is a digest of the (subject, run, segment, partition) assignment, so
+    two runs share it exactly when they were trained and tested on the same
+    partition.
+    """
+    rows = []
+    for split_name in ("train", "val", "test"):
+        for idx in split_indices[split_name]:
+            meta = get_dataset_segment_metadata(dataset, idx)
+            rows.append({
+                "dataset_index": int(idx),
+                "dataset_name": str(meta.get("dataset_name", "")),
+                "subject": str(meta.get("subject", "")),
+                "session": str(meta.get("session", "")),
+                "run": str(meta.get("run", "")),
+                "segment_idx": int(meta.get("segment_idx", -1)),
+                "split": split_name,
+                "group_key_sha1": hashlib.sha1(
+                    str(idx_to_group.get(idx, "")).encode("utf-8")
+                ).hexdigest()[:12],
+            })
+    rows.sort(key=lambda row: row["dataset_index"])
+    digest_source = "\n".join(
+        f"{row['dataset_name']}|{row['subject']}|{row['session']}|{row['run']}|"
+        f"{row['segment_idx']}|{row['group_key_sha1']}|{row['split']}"
+        for row in rows
+    )
+    split_id = hashlib.sha256(digest_source.encode("utf-8")).hexdigest()[:12]
+
+    save_dir = Path(save_dir)
+    with (save_dir / "split_assignment.csv").open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    split_method = str(cfg.data.get("split_method", "hash_threshold"))
+    summary = {
+        "split_id": split_id,
+        "split_method": split_method,
+        "split_seed": None if split_method == "runs" else resolve_split_seed(cfg),
+        "split_ratios": [float(value) for value in cfg.data.get("split_ratios", [])],
+        "val_runs": _as_list(cfg.data.get("val_runs", None)),
+        "test_runs": _as_list(cfg.data.get("test_runs", None)),
+        "segments": {name: len(split_indices[name]) for name in ("train", "val", "test")},
+        "unique_groups": {
+            name: len({idx_to_group[idx] for idx in split_indices[name]})
+            for name in ("train", "val", "test")
+        },
+    }
+    _write_json(save_dir / "split_assignment.json", summary)
+    logger.info(f"Split id: {split_id} ({summary['unique_groups']} unique groups)")
+    return summary
 
 
 def build_vocabulary_from_word_datasets(datasets: List[Any]) -> Tuple[List[str], Counter]:
@@ -920,6 +1089,7 @@ def create_word_level_collate_fn(word_to_idx: Dict[str, int]):
         # Extract word labels and subsegment info
         word_labels = []
         subsegment_info = []
+        window_meta = []
 
         for batch_idx, sample in enumerate(batch):
             for subseg_idx, (word, boundary) in enumerate(zip(sample['words'], sample['subsegment_boundaries'])):
@@ -930,6 +1100,15 @@ def create_word_level_collate_fn(word_to_idx: Dict[str, int]):
                     continue
 
                 word_labels.append(word_to_idx[word])
+                window_meta.append({
+                    'dataset_name': sample.get('dataset_name', ''),
+                    'subject': sample.get('subject', ''),
+                    'session': sample.get('session', ''),
+                    'run': sample.get('run', ''),
+                    'segment_idx': sample.get('segment_idx', -1),
+                    'position': subseg_idx,
+                    'word': word,
+                })
                 subsegment_info.append({
                     'batch_idx': batch_idx,
                     'subseg_idx': subseg_idx,
@@ -941,6 +1120,7 @@ def create_word_level_collate_fn(word_to_idx: Dict[str, int]):
             'meg': meg,
             'word_labels': torch.tensor(word_labels, dtype=torch.long),
             'subsegment_info': subsegment_info,
+            'window_meta': window_meta,
             'sensor_xyzdir': sensor_xyzdir,
             'sensor_types': sensor_types,
             'sensor_mask': sensor_mask
@@ -1180,6 +1360,31 @@ def initialize_criss_cross_from_scratch(
         })
 
     return model
+
+
+def copy_magnetometer_row_to_eeg_row(
+    model: CrissCrossTransformerModule,
+    magnetometer_row: int = 1,
+    eeg_row: int = 2,
+) -> None:
+    """Initialise the EEG sensor-type embedding from the magnetometer one.
+
+    MEG-XL checkpoints only have gradiometer and magnetometer rows, so loading
+    one into the three-row table leaves the EEG row at its random
+    initialisation. The EEG curriculum starts that row as a copy of the
+    magnetometer row; this does the same when MEG-XL is fine-tuned directly.
+    """
+    weight = model.sensor_type_layer.weight
+    if weight.shape[0] <= max(magnetometer_row, eeg_row):
+        raise ValueError(
+            f"sensor_type_layer has {weight.shape[0]} rows; cannot copy row "
+            f"{magnetometer_row} into row {eeg_row}"
+        )
+    with torch.no_grad():
+        weight[eeg_row].copy_(weight[magnetometer_row])
+    logger.info(
+        f"  EEG sensor-type row {eeg_row} initialised from magnetometer row {magnetometer_row}"
+    )
 
 
 def resolve_initial_checkpoint(cfg: DictConfig) -> Tuple[str, Optional[str], str]:
@@ -2078,6 +2283,8 @@ def main(cfg: DictConfig):
             architecture_checkpoint_path=architecture_checkpoint,
             report_path=report_path,
         )
+        if cfg.model.get("init_eeg_row_from_magnetometer", False):
+            copy_magnetometer_row_to_eeg_row(criss_cross_model)
 
     # 3. Build vocabulary - will be done after dataset creation for both split modes
     # Note: Vocabulary now includes ALL words (no top-K filtering)
@@ -2119,6 +2326,14 @@ def main(cfg: DictConfig):
         logger.info(f"  Val: {len(val_indices)} segments ({len(val_indices)/len(full_dataset)*100:.1f}%)")
         logger.info(f"  Test: {len(test_indices)} segments ({len(test_indices)/len(full_dataset)*100:.1f}%)")
 
+        split_summary = write_split_assignment(
+            save_dir,
+            full_dataset,
+            cfg,
+            {"train": train_indices, "val": val_indices, "test": test_indices},
+            idx_to_group,
+        )
+
         # Create subset datasets
         train_dataset_full = torch.utils.data.Subset(full_dataset, train_indices)
         val_dataset = torch.utils.data.Subset(full_dataset, val_indices)
@@ -2144,6 +2359,7 @@ def main(cfg: DictConfig):
             "val": int(len(val_dataset)),
             "test": int(len(test_dataset)),
             "total": int(len(full_dataset)),
+            "split_id": split_summary["split_id"],
         }
 
         # Validate no sentence leakage across splits
@@ -2254,6 +2470,15 @@ def main(cfg: DictConfig):
     logger.info(f"  Train: {len(train_dataset)} segments")
     logger.info(f"  Val: {len(val_dataset)} segments")
     logger.info(f"  Test: {len(test_dataset)} segments")
+
+    if bool(cfg.evaluation.get("save_test_scores", False)):
+        # Index -> word for test_scores.npz (see brainstorm/window_predictions.py).
+        vocab_path = Path(cfg.logging.save_dir) / "vocab.json"
+        vocab_path.parent.mkdir(parents=True, exist_ok=True)
+        vocab_path.write_text(
+            json.dumps(sorted(word_to_idx, key=word_to_idx.get), ensure_ascii=False),
+            encoding="utf-8",
+        )
 
     # Create collate function
     collate_fn = create_word_level_collate_fn(word_to_idx)

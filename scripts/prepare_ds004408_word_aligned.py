@@ -109,6 +109,13 @@ def build_manifest(dataset: OpenNeuroEEGDs004408WordAlignedDataset) -> tuple[lis
         "drop_bad_channels": dataset.drop_bad_channels,
         "eeg_sensor_type": dataset.eeg_sensor_type,
         "configured_word_tiers": list(dataset.word_tier_names),
+        "drop_pause_markers": dataset.drop_pause_markers,
+        "pause_markers": sorted(dataset.pause_markers),
+        "clitic_handling": dataset.clitic_handling,
+        "token_filter_counts": dict(
+            dataset.alignment_report.get("token_filter_counts", {})
+        ),
+        "unique_sequences": len({row["sentence_split_key"] for row in rows}),
         "selected_word_tier_counts": dict(sorted(tier_counts.items())),
         "skipped_recordings": skipped,
         "top_words": word_counter.most_common(50),
@@ -163,6 +170,15 @@ def main() -> None:
         default=True,
     )
     parser.add_argument(
+        "--drop-pause-markers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    parser.add_argument(
+        "--clitic-handling", choices=["merge", "drop", "keep"], default="merge"
+    )
+    parser.add_argument("--cache-version", default=None)
+    parser.add_argument(
         "--warm-cache",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -190,7 +206,10 @@ def main() -> None:
         drop_bad_channels=args.drop_bad_channels,
         eeg_sensor_type=args.eeg_sensor_type,
         word_tier_names=_parse_list(args.word_tier_names),
+        drop_pause_markers=args.drop_pause_markers,
+        clitic_handling=args.clitic_handling,
         allow_missing_word_alignment=False,
+        **({"cache_version": args.cache_version} if args.cache_version else {}),
     )
 
     rows, summary = build_manifest(dataset)

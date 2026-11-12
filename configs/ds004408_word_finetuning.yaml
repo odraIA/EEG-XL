@@ -10,6 +10,9 @@ model:
   # Physical ds004408 sensors always remain EEG=2. This value only selects
   # which learned sensor-type embedding row is used by the checkpoint.
   eeg_sensor_embedding_type_id: 2
+  # Copy the magnetometer sensor-type row into the EEG row after loading. Only
+  # needed when a MEG-XL checkpoint (no EEG row) is fine-tuned directly.
+  init_eeg_row_from_magnetometer: false
   word_mlp:
     hidden_dim: 2048
     embed_dim: 1024
@@ -20,8 +23,16 @@ data:
   dataset_name: "openneuroEEG_ds004408"
   task_mode: "listening"
   root: "./datasets/OpenNeuroEEG_ds004408"
-  cache_dir: "./data/cache/ds004408_word_aligned_v2"
-  cache_version: "ds004408_word_aligned_v2"
+  cache_dir: "./data/cache/ds004408_word_aligned_v3"
+  cache_version: "ds004408_word_aligned_v3"
+
+  # The word tier contains forced-aligner pause labels ("sp", "sil") and
+  # clitics split into their own interval ("boy" + "s", "don" + "t").
+  # Pauses are removed and clitics rejoined to their host word before words
+  # are grouped into sequences. Set drop_pause_markers=false and
+  # clitic_handling=keep (with the v2 cache) to reproduce the old runs.
+  drop_pause_markers: true
+  clitic_handling: "merge"
 
   max_channel_dim: 128
   montage_name: "biosemi128"
@@ -39,6 +50,15 @@ data:
   use_hashed_split: true
   split_group: "sentence"
   split_ratios: [0.8, 0.1, 0.1]
+  # The partition is fixed by split_seed, independently of `seed`, which only
+  # controls initialisation, data order and the training-subset sampling.
+  # hash_rank: rank sequences by salted hash and cut at exact 80/10/10.
+  # hash_threshold: historical per-sequence threshold (uneven sizes).
+  # runs: hold out whole runs listed in val_runs / test_runs.
+  split_method: "hash_rank"
+  split_seed: 42
+  val_runs: null
+  test_runs: null
   all_sessions: null
   train_pct: 1.0
   train_sessions: null
@@ -88,6 +108,12 @@ evaluation:
   retrieval_set_sizes: [50, 250]
   k: 10
   evaluate_test_during_training: false
+  # Writes test_predictions.csv.gz (one row per scored window with the rank of
+  # the true word in each retrieval set and in the full vocabulary).
+  save_test_predictions: true
+  # Also writes test_scores.npz (cosine similarity of each test window to the
+  # whole vocabulary, ~70 MB) and vocab.json with the word strings.
+  save_test_scores: false
 
 logging:
   wandb_project: "brainstorm-eeg-eval"

@@ -47,13 +47,24 @@ PAPER_MODEL_LABELS = {
     "random_init": "Arquitectura aleatoria",
     "eeg_from_scratch": "Checkpoint EEG desde cero",
     "eeg_pretrained": "Checkpoint EEG preentrenado",
+    "megxl_eeg2": "Currículum MEG-XL → EEG (emb. 2)",
+    "megxl_eeg1": "Currículum MEG-XL → EEG (emb. 1)",
 }
 
 PAPER_MODEL_COLORS = {
     "random_init": "#6f6f6f",
     "eeg_from_scratch": "#4477aa",
     "eeg_pretrained": "#cc3355",
+    "megxl_eeg2": "#228833",
+    "megxl_eeg1": "#ccbb44",
 }
+
+_FALLBACK_COLORS = ("#ee6677", "#66ccee", "#aa3377", "#bbbbbb")
+
+
+def _model_color(label: str, index: int) -> str:
+    """Return the paper color for a model label, falling back for unknown labels."""
+    return PAPER_MODEL_COLORS.get(label, _FALLBACK_COLORS[index % len(_FALLBACK_COLORS)])
 
 
 @dataclass(frozen=True)
@@ -715,7 +726,7 @@ def _plot_paper_data_efficiency(
 
     fig, ax = plt.subplots(figsize=(7.0, 4.7))
     if multiple_ratios:
-        for label in label_order:
+        for index, label in enumerate(label_order):
             model_rows = sorted(
                 [row for row in relevant if row.get("model") == label],
                 key=lambda row: _to_float(row.get("train_pct")),
@@ -733,7 +744,7 @@ def _plot_paper_data_efficiency(
                 marker="o",
                 capsize=3,
                 linewidth=1.8,
-                color=PAPER_MODEL_COLORS.get(label),
+                color=_model_color(label, index),
                 label=_display_name(label),
             )
         if all(value > 0 for value in train_pcts):
@@ -749,7 +760,10 @@ def _plot_paper_data_efficiency(
         y = np.asarray([_to_float(row.get("balanced_mean")) for row in model_rows])
         sem = np.asarray([_to_float(row.get("balanced_sem")) for row in model_rows])
         yerr = np.where(np.isfinite(sem), sem, 0.0)
-        colors = [PAPER_MODEL_COLORS.get(str(row.get("model"))) for row in model_rows]
+        colors = [
+            _model_color(str(row.get("model")), index)
+            for index, row in enumerate(model_rows)
+        ]
         ax.bar(x, y, yerr=yerr, capsize=4, color=colors)
         ax.set_xticks(
             x,

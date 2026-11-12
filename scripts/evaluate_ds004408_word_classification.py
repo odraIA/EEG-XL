@@ -55,7 +55,9 @@ def get_dataset_extra_kwargs(dataset_type: str, cfg: DictConfig) -> Dict[str, An
             "word_tier_names": list(cfg.data.get("word_tier_names", ["word", "words"])),
             "montage_name": cfg.data.get("montage_name", "biosemi128"),
             "drop_bad_channels": bool(cfg.data.get("drop_bad_channels", True)),
-            "cache_version": cfg.data.get("cache_version", "ds004408_word_aligned_v2"),
+            "cache_version": cfg.data.get("cache_version", "ds004408_word_aligned_v3"),
+            "drop_pause_markers": bool(cfg.data.get("drop_pause_markers", True)),
+            "clitic_handling": str(cfg.data.get("clitic_handling", "merge")),
             "allow_missing_word_alignment": False,
         }
     return _BASE_GET_DATASET_EXTRA_KWARGS(dataset_type, cfg)
@@ -143,7 +145,23 @@ def _configure_eeg_sensor_embedding() -> int:
     return embedding_type_id
 
 
+def _limit_gpu_memory() -> None:
+    """Cap this process's share of the GPU so several runs can share a device.
+
+    Without a cap the caching allocator grows into all free memory, and a
+    second run on the same GPU fails even though both would fit.
+    """
+    limit_mib = os.environ.get("DS004408_GPU_MEMORY_LIMIT_MIB")
+    if not limit_mib or not torch.cuda.is_available():
+        return
+    total_mib = torch.cuda.get_device_properties(0).total_memory / 2**20
+    fraction = min(1.0, float(limit_mib) / total_mib)
+    torch.cuda.set_per_process_memory_fraction(fraction, 0)
+    print(f"GPU memory capped at {float(limit_mib):.0f} MiB ({fraction:.3f} of the device)")
+
+
 def main() -> Any:
+    _limit_gpu_memory()
     _configure_eeg_sensor_embedding()
     evaluator.get_dataset_class = get_dataset_class
     evaluator.get_default_max_channel_dim = get_default_max_channel_dim
