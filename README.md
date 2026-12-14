@@ -82,3 +82,7 @@ Protocol decisions (pause markers, clitics, split, vocabulary) and the checks th
 - This work grew out of the Master's thesis: Díaz Peris, R. (2026). *Transferencia de modelos MEG de contexto largo a EEG para clasificación de palabras en escucha natural*. Universitat Politècnica de València. [riunet.upv.es/handle/10251/240421](https://riunet.upv.es/handle/10251/240421)
 - Citation: [`CITATION.cff`](CITATION.cff).
 - License: [`LICENSE`](LICENSE); code derived from MEG-XL is covered by [`LICENSE_MEGXL`](LICENSE_MEGXL).
+
+## Disclaimer
+
+Claude appears as a contributor to this repository, but it was only used to prepare this public version from a private repository containing all my neuroscience projects.
